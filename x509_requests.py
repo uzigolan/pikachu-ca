@@ -83,12 +83,15 @@ def generate_csr():
         if not csr_name or not key_id or not profile_id:
             flash("All fields are required.", "error")
             return redirect(url_for("requests.generate_csr"))
-        from x509_keys import Key
+        from x509_keys import Key, is_kem_key
         from x509_profiles import Profile
         key_obj = Key.query.get(key_id)
         profile_obj = Profile.query.get(profile_id)
         if not key_obj or not profile_obj:
             flash("Invalid selection.", "error")
+            return redirect(url_for("requests.generate_csr"))
+        if is_kem_key(key_obj):
+            flash("ML-KEM keys cannot sign certificate requests.", "error")
             return redirect(url_for("requests.generate_csr"))
         
         # Write profile content to temporary file
@@ -139,7 +142,7 @@ def generate_csr():
             pass
         flash("CSR created successfully.", "success")
         return redirect(url_for("requests.list_csrs"))
-    from x509_keys import Key
+    from x509_keys import Key, is_kem_key
     from x509_profiles import Profile
     # Only show profiles with [ req ] section in their content
     if current_user.is_authenticated and hasattr(current_user, 'is_admin') and current_user.is_admin():
@@ -148,6 +151,7 @@ def generate_csr():
     else:
         keys = Key.query.filter_by(user_id=current_user.id).order_by(Key.created_at.desc()).all()
         profiles = [p for p in Profile.query.filter_by(user_id=current_user.id).order_by(Profile.id.desc()).all() if p.content and '[ req ]' in p.content]
+    keys = [key for key in keys if not is_kem_key(key)]
     return render_template("generate_csr.html", keys=keys, profiles=profiles)
 
 

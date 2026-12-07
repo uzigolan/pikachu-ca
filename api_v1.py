@@ -25,11 +25,11 @@ from flask import Blueprint, current_app, g, jsonify, request
 from edition import feature_enabled
 from events import log_event
 from extensions import db
-from openssl_utils import get_provider_args
+from openssl_utils import get_available_key_algorithms, get_provider_args
 from ra_policies import DEFAULT_VALIDITY_DAYS, RAPolicyManager
 from user_models import get_all_users, get_user_by_id, create_user_db
 from users import verify_api_token
-from x509_keys import Key
+from x509_keys import Key, is_kem_key
 from x509_profiles import Profile
 from x509_requests import CSR
 
@@ -607,6 +607,12 @@ def generate_key():
         else:  # PQC
             if not feature_enabled("pqc_keys"):
                 return jsonify({"error": "PQC keys require the Enterprise edition"}), 403
+            try:
+                available = get_available_key_algorithms()
+            except (OSError, subprocess.SubprocessError) as e:
+                return jsonify({"error": f"Unable to check PQC key algorithms: {e}"}), 503
+            if pqc_alg.lower() not in available:
+                return jsonify({"error": "PQC algorithm unavailable in active OpenSSL providers"}), 400
             cmd = ["openssl", "genpkey", "-algorithm", pqc_alg]
             cmd.extend(get_provider_args())
             cmd.extend(["-out", priv_path])
@@ -785,6 +791,8 @@ def generate_csr():
         key_obj = Key.query.filter_by(id=key_id, user_id=g.token_user.id).first()
     if not key_obj:
         return jsonify({"error": "Key not found or access denied"}), 404
+    if is_kem_key(key_obj):
+        return jsonify({"error": "ML-KEM keys cannot sign certificate requests"}), 400
 
     profile_obj = Profile.query.get(profile_id)
     if not profile_obj:

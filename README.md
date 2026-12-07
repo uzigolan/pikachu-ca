@@ -108,7 +108,7 @@ Enterprise-only features include:
 - User API tokens
 - LDAP auth integration
 - HashiCorp Vault integration
-- PQC key generation from UI (`/generate` -> `PQC`) when `oqs-provider` is installed
+- PQC key generation from UI (`/generate` -> `PQC`) when the active OpenSSL providers support the selected algorithm
 - Code vulnerabilities reports (`/security/bandit-report-interactive`, `/security/pip-audit-interactive`, `/security/pip-licenses-interactive`)
 - OpenSSL runtime info page (`/security/openssl-info`) captured at app startup
 
@@ -152,7 +152,7 @@ Enterprise-only features include:
 - **Issuance & revocation** with automated CRL generation
 - **Protocol support:** SCEP and EST enrollment; OCSP validation
 - **HashiCorp Vault integration** for CA key isolation and signing
-- **Post-Quantum ready** (e.g., Dilithium via oqs-provider)
+- **Post-Quantum key options** using supported native OpenSSL algorithms or oqs-provider
 - **MQTT/TLS integration** for client-authenticated messaging
 - **Multi-tenant RBAC** with user ownership and admin controls
 

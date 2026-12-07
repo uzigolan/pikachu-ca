@@ -1,0 +1,9 @@
+config_diagnostics = 1
+.include = /etc/pki/tls/openssl.cnf
+
+[crypto_policy]
+MinProtocol = TLSv1.3
+MaxProtocol = TLSv1.3
+Groups = MLKEM1024
+SignatureAlgorithms = mldsa87
+Ciphersuites = TLS_AES_256_GCM_SHA384

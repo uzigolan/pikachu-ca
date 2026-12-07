@@ -44,6 +44,7 @@
         <option value="{{ pqc_value }}">{{ pqc_label }}</option>
         {% endfor %}
       </select>
+      <small>ML-DSA keys sign requests; ML-KEM keys are for encapsulation and cannot sign CSRs.</small>
     </div>
 
     <button type="submit" class="btn btn-primary" data-testid="btn-generate-key">Generate Key</button>

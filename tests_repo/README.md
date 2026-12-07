@@ -5,6 +5,7 @@ Two pytest suites live here:
 - `test_certificates_api.py`: API/PowerShell flows (basic endpoints, EST, EST mTLS, SCEP, SCEP renewal, SCEP with challenge, and token-authenticated key API coverage) plus artifact/DB cleanup.
 - `test_certificates_scale.py`: certificate-list scale coverage for `/certs`, including pagination and lazy metadata cache backfill.
 - `../tests/test_scep_renewal.py`: isolated SCEP renewal, event success/failure, schema-upgrade, and certificate-relationship visibility tests (no live database required).
+- `test_pqc_key_options.py` and `test_cnsa_listener.py`: isolated PQC key generation, CSR restrictions, and CNSA listener policy tests. Run with `.venv\Scripts\python.exe -m pytest --noconftest tests_repo\test_pqc_key_options.py tests_repo\test_cnsa_listener.py`.
 
 ## Quick start
 - Activate venv: `.\.venv\Scripts\activate`

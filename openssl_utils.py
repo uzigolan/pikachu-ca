@@ -3,9 +3,18 @@ Utility functions for OpenSSL operations with optional oqsprovider support.
 """
 import subprocess
 import functools
+import re
 
 # Global cache for provider availability
 _OQSPROVIDER_AVAILABLE = None
+
+
+def cnsa_listener_enabled(config, logger):
+    try:
+        return config.getboolean("CNSA_HTTPS", "enabled", fallback=False)
+    except ValueError as exc:
+        logger.error("Invalid CNSA_HTTPS.enabled; listener disabled: %s", exc)
+        return False
 
 
 def check_oqsprovider_available():
@@ -42,8 +51,21 @@ def get_provider_args():
     Returns a list of arguments to insert into OpenSSL commands.
     """
     if check_oqsprovider_available():
-        return ["-provider", "oqsprovider"]
+        return ["-provider", "default", "-provider", "oqsprovider"]
     return []
+
+@functools.lru_cache(maxsize=1)
+def get_available_key_algorithms():
+    """Return algorithm identifiers advertised by the active key managers."""
+    cmd = ["openssl", "list", "-key-managers"]
+    cmd.extend(get_provider_args())
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=10)
+    algorithms = set()
+    for line in result.stdout.splitlines():
+        if "IDs:" in line:
+            identifiers = line.split("IDs:", 1)[1].split("@", 1)[0]
+            algorithms.update(token.lower() for token in re.findall(r"[A-Za-z0-9_.-]+", identifiers))
+    return algorithms
 
 
 def build_openssl_command(base_cmd, use_provider=True):
@@ -85,3 +107,4 @@ def reset_provider_cache():
     """
     global _OQSPROVIDER_AVAILABLE
     _OQSPROVIDER_AVAILABLE = None
+    get_available_key_algorithms.cache_clear()

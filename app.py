@@ -55,7 +55,7 @@ from extensions import db           # Shared SQLAlchemy instance
 from x509_profiles import x509_profiles_bp, Profile, X509_PROFILE_DIR
 from x509_keys import x509_keys_bp, Key
 from x509_requests import x509_requests_bp
-from openssl_utils import get_provider_args
+from openssl_utils import cnsa_listener_enabled, get_provider_args
 from ra_policies import RAPolicyManager, DEFAULT_VALIDITY_DAYS
 from edition import get_edition, is_enterprise, feature_enabled
 
@@ -375,6 +375,9 @@ logging.Logger.trace = trace
 # Note: _cfg is loaded at line ~243, basedir at line ~239
 log_level_str = _cfg.get("LOGGING", "log_level", fallback="DEBUG").upper()
 log_file_path = _cfg.get("LOGGING", "log_file", fallback="logs/server.log")
+if os.environ.get("PIKACHU_CNSA_LISTENER") == "1":
+    log_stem, log_extension = os.path.splitext(log_file_path)
+    log_file_path = f"{log_stem}-cnsa{log_extension}"
 
 # Map level name to logging constant
 level_map = {
@@ -3649,6 +3652,40 @@ if __name__ == "__main__":
     except Exception as e:
         app.logger.warning(f"Failed to initialize CRL on startup: {e}")
     
+    if cnsa_listener_enabled(_cfg, app.logger):
+        import atexit
+        import sys
+
+        cnsa_env = os.environ.copy()
+        cnsa_env["OPENSSL_CONF"] = str(Path(basedir).joinpath("pki-https", "openssl-cnsa.cnf"))
+        cnsa_env["CNSA_PARENT_PID"] = str(os.getpid())
+        cnsa_env["PIKACHU_CNSA_LISTENER"] = "1"
+        try:
+            cnsa_process = subprocess.Popen(
+                [sys.executable, str(Path(basedir).joinpath("cnsa_https.py"))],
+                cwd=basedir,
+                env=cnsa_env,
+            )
+        except OSError:
+            app.logger.exception("Unable to start transitional CNSA HTTPS listener")
+        else:
+            def stop_cnsa_process():
+                if cnsa_process.poll() is None:
+                    cnsa_process.terminate()
+                    try:
+                        cnsa_process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        cnsa_process.kill()
+                        cnsa_process.wait()
+
+            def monitor_cnsa_process():
+                status = cnsa_process.wait()
+                if status:
+                    app.logger.error("Transitional CNSA HTTPS listener exited with status %s", status)
+
+            atexit.register(stop_cnsa_process)
+            Thread(target=monitor_cnsa_process, daemon=True).start()
+
     Thread(target=run_https).start()
     Thread(target=run_trusted_https).start()
     Thread(target=run_http_general, daemon=True).start()

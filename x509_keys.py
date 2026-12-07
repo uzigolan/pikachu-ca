@@ -9,7 +9,7 @@ from datetime import datetime
 from flask import Blueprint, request, render_template, redirect, url_for, flash, send_file, make_response, jsonify, abort
 from flask_login import login_required, current_user
 from extensions import db
-from openssl_utils import get_provider_args, is_pqc_available
+from openssl_utils import get_available_key_algorithms, get_provider_args
 from edition import feature_enabled
 
 x509_keys_bp = Blueprint("keys", __name__, template_folder="html_templates")
@@ -19,15 +19,37 @@ PQC_ALGORITHM_CHOICES = [
     ("mldsa65", "mldsa65 (Dilithium3 / NIST L3)"),
     ("mldsa87", "mldsa87 (Dilithium5 / NIST L5)"),
     ("p384_mldsa65", "P-384 / ML-DSA-65 Composite"),
+    ("mlkem512", "ML-KEM-512 (encapsulation only)"),
+    ("mlkem768", "ML-KEM-768 (encapsulation only)"),
+    ("mlkem1024", "ML-KEM-1024 (encapsulation only)"),
 ]
 
 PQC_ALGORITHM_LABELS = dict(PQC_ALGORITHM_CHOICES)
+KEM_ALGORITHMS = frozenset(("mlkem512", "mlkem768", "mlkem1024"))
 PQC_OID_TO_NAME = {
     "2.16.840.1.101.3.4.3.17": "mldsa44",
+    "2.16.840.1.101.3.4.3.18": "mldsa65",
+    "2.16.840.1.101.3.4.3.19": "mldsa87",
+    "2.16.840.1.101.3.4.4.1": "mlkem512",
+    "2.16.840.1.101.3.4.4.2": "mlkem768",
+    "2.16.840.1.101.3.4.4.3": "mlkem1024",
     "1.3.6.1.4.1.2.267.7.4.4": "mldsa44",
     "1.3.6.1.4.1.2.267.7.6.5": "mldsa65",
     "1.3.6.1.4.1.2.267.7.8.7": "mldsa87",
 }
+
+def available_pqc_choices():
+    available = get_available_key_algorithms()
+    return [(value, label) for value, label in PQC_ALGORITHM_CHOICES if value in available]
+
+
+def is_kem_key(key_obj):
+    alg = (getattr(key_obj, "pqc_alg", None) or getattr(key_obj, "key_type", None) or "").lower()
+    alg = PQC_OID_TO_NAME.get(alg, alg)
+    if alg.startswith("id-alg-"):
+        alg = alg[len("id-alg-"):]
+    alg = alg.replace("-", "")
+    return alg in KEM_ALGORITHMS
 
 
 def get_pqc_algorithm_label(pqc_alg):
@@ -133,7 +155,12 @@ class Key(db.Model):
 @login_required
 def generate_key():
     pqc_enabled = feature_enabled("pqc_keys")
-    pqc_available = is_pqc_available()
+    pqc_algorithms = []
+    if pqc_enabled:
+        try:
+            pqc_algorithms = available_pqc_choices()
+        except (OSError, subprocess.SubprocessError) as e:
+            flash(f"Unable to check PQC key algorithms: {e}", "error")
     if request.method == "POST":
         key_name = request.form.get("key_name")
         if not key_name:
@@ -164,14 +191,14 @@ def generate_key():
                     flash("PQC key generation is available in Enterprise edition only.", "error")
                     os.unlink(priv_path)
                     return redirect(url_for("keys.generate_key"))
-                if not pqc_available:
-                    flash("PQC key generation is unavailable (oqs-provider not installed).", "error")
-                    os.unlink(priv_path)
-                    return redirect(url_for("keys.generate_key"))
                 # pull the PQC algorithm choice
                 pqc_alg = request.form.get("pqc_alg", "mldsa44")
                 if pqc_alg not in PQC_ALGORITHM_LABELS:
                     flash("Invalid PQC algorithm selected.", "error")
+                    os.unlink(priv_path)
+                    return redirect(url_for("keys.generate_key"))
+                if pqc_alg not in dict(pqc_algorithms):
+                    flash("Selected PQC algorithm is unavailable in the active OpenSSL providers.", "error")
                     os.unlink(priv_path)
                     return redirect(url_for("keys.generate_key"))
                 cmd = ["openssl", "genpkey", "-algorithm", pqc_alg]
@@ -244,9 +271,9 @@ def generate_key():
 
     return render_template(
         "generate_key.html",
-        pqc_available=pqc_available,
+        pqc_available=bool(pqc_algorithms),
         pqc_enabled=pqc_enabled,
-        pqc_algorithms=PQC_ALGORITHM_CHOICES,
+        pqc_algorithms=pqc_algorithms,
     )
 
 def generate_keyX():
@@ -324,9 +351,14 @@ from zoneinfo import ZoneInfo
 def check_key_supported(key_obj):
     """Check if a key can be processed. Returns (is_supported, error_message)"""
     if normalize_key_type(key_obj.key_type) == "PQC":
-        from openssl_utils import check_oqsprovider_available
-        if not check_oqsprovider_available():
-            return False, "Unsupported (requires oqsprovider)"
+        algorithm = (getattr(key_obj, "pqc_alg", None) or "").lower()
+        if not algorithm:
+            algorithm = PQC_OID_TO_NAME.get((key_obj.key_type or "").strip(), "")
+        try:
+            if algorithm and algorithm not in get_available_key_algorithms():
+                return False, "Unsupported by active OpenSSL providers"
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, f"Could not check OpenSSL algorithms: {e}"
     return True, None
 
 def build_key_formats(key_obj):

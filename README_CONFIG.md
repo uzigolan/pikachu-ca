@@ -93,6 +93,42 @@ python app.py
 
 Both HTTPS listeners use the process OpenSSL configuration for TLS groups. On Rocky Linux, Pikachu automatically loads `pki-https/openssl-mlkem.cnf` when `OPENSSL_CONF` is not already set and the system OpenSSL config exists. The overlay retains the system crypto-policy settings and prefers `X25519MLKEM768`, followed by `X25519`, `secp256r1`, and `secp384r1`. Restart Pikachu after changing the config. If `OPENSSL_CONF` is set externally, that config must provide the same `Groups` setting.
 
+## [CNSA_HTTPS]
+Add this section if it is not present in your local `config.ini`:
+
+```ini
+[CNSA_HTTPS]
+enabled = false
+port = 4444
+server_name = pikachu-ca.rnd.rad.com
+ssl_cert = pki-https/cnsa.crt
+ssl_key = pki-https/cnsa.key
+intermediate_cert = pki-https/cnsa-ca-sub.crt
+root_cert = pki-https/cnsa-ca-root.crt
+```
+
+- **enabled**: Start the separate listener process when Pikachu starts. Default `false`.
+- **port**: Listener port, distinct from the other listeners.
+- **server_name**: DNS name to verify against the server certificate.
+- **ssl_cert**, **ssl_key**: Server certificate and matching private key.
+- **intermediate_cert**, **root_cert**: Issuer certificate and trusted root for startup verification.
+
+Paths may be absolute or relative to the project root. With `enabled = true`, Pikachu starts a separate Python process using `pki-https/openssl-cnsa.cnf`. It requires Rocky Linux's system OpenSSL configuration and a Python TLS library supporting ML-KEM-1024 and ML-DSA-87. It checks the certificate chain and key, and runs positive and negative local handshake tests before listening. Startup failure is logged and leaves port 4444 closed; the existing listeners are unaffected. Restart Pikachu after configuration changes.
+
+The listener uses TLS 1.3, ML-KEM-1024, ML-DSA-87 handshake signatures and `TLS_AES_256_GCM_SHA384`. It does not require client certificates. The supplied RSA intermediate and ECDSA root make this a **transitional test listener, not CNSA 2.0 compliant**. The client must support ML-DSA and accept the classical signatures in this certificate chain. A compliant chain, certificate profile, revocation and validated cryptographic modules require separate verification.
+
+The separate process has independent in-memory state, including PSK rotation history and login/LDAP caches. To avoid competing log rotations, it writes to a separate file with `-cnsa` added before the configured log file extension (for example, `logs/server-cnsa.log`). Its OpenSSL TLS policy also applies to outgoing TLS connections from that process; Vault or other external integrations using classical-only TLS may fail. Control access to the existing listeners separately if users must not bypass port 4444.
+
+On the deployment host, verify the expected connection and inspect its negotiated parameters:
+
+```bash
+openssl s_client -connect pikachu-ca.rnd.rad.com:4444 -servername pikachu-ca.rnd.rad.com -tls1_3 -groups MLKEM1024 -sigalgs mldsa87:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp256r1_sha256 -ciphersuites TLS_AES_256_GCM_SHA384 -CAfile pki-https/cnsa-ca-root.crt -verify_hostname pikachu-ca.rnd.rad.com -verify_return_error -brief
+```
+
+The reported peer signature must be ML-DSA-87. Also verify that connections offering only a classical group, another cipher or a classical handshake signature fail.
+
+Enterprise PQC key generation shows ML-DSA and ML-KEM algorithms advertised by the active OpenSSL providers. ML-KEM keys are for encapsulation and cannot sign a CSR. The hybrid TLS groups are negotiated by TLS and are not CA signing keys.
+
 ## [PATHS]
 - **crl_path**: Path to CRL file.
 - **server_ext_cfg**: Path to server extension config file.
