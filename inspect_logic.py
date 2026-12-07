@@ -5,12 +5,14 @@ import tempfile
 import time
 import shutil
 from pathlib import Path
+from asn1crypto import core as asn1_core, pem as asn1_pem
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, ed448, padding, rsa
 from cryptography.x509.oid import ExtensionOID, NameOID
+from openssl_utils import HYBRID_KEM_ALGORITHMS, hybrid_kem_environment
 
 
 def _log_debug(logger, message, *args):
@@ -18,9 +20,9 @@ def _log_debug(logger, message, *args):
         logger.debug(message, *args)
 
 
-def _run_command(cmd, logger, text=True, input_data=None, check=False):
+def _run_command(cmd, logger, text=True, input_data=None, check=False, env=None):
     start = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=text, input=input_data, check=check)
+    proc = subprocess.run(cmd, capture_output=True, text=text, input=input_data, check=check, env=env)
     elapsed = time.monotonic() - start
     _log_debug(
         logger,
@@ -123,6 +125,32 @@ def _convert_private_key_to_putty(path, logger):
             pass
 
 
+def _hybrid_key_environment(data, config):
+    if not config or not data.startswith(("-----BEGIN PRIVATE KEY-----", "-----BEGIN PUBLIC KEY-----")):
+        return None
+    try:
+        label, _, der = asn1_pem.unarmor(data.encode("ascii"))
+        if label not in ("PRIVATE KEY", "PUBLIC KEY"):
+            return None
+        key_info = asn1_core.Sequence.load(der, strict=True)
+        algorithm = key_info[1 if label == "PRIVATE KEY" else 0]
+        if not isinstance(algorithm, asn1_core.Sequence):
+            return None
+        oid_value = algorithm[0]
+        if not isinstance(oid_value, asn1_core.ObjectIdentifier):
+            return None
+        oid = oid_value.dotted
+    except (ValueError, TypeError, IndexError, UnicodeEncodeError):
+        return None
+    configured_oids = {config.get(name, "").strip() for name in HYBRID_KEM_ALGORITHMS.values()}
+    if oid not in configured_oids:
+        return None
+    env = hybrid_kem_environment(config)
+    if env is None:
+        raise ValueError("Experimental hybrid KEM configuration is disabled")
+    return env
+
+
 def run_inspect(
     data,
     der_types,
@@ -133,7 +161,8 @@ def run_inspect(
     is_pqc_public_key,
     is_ssh2_supported,
     logger=None,
-    include_formats=False
+    include_formats=False,
+    hybrid_kem_config=None,
 ):
     formats = None
     if not data:
@@ -142,6 +171,10 @@ def run_inspect(
 
     is_pem = data.startswith("-----BEGIN ")
     _log_debug(logger, "[INSPECT] start len=%s is_pem=%s include_formats=%s", len(data), is_pem, include_formats)
+    try:
+        hybrid_env = _hybrid_key_environment(data, hybrid_kem_config)
+    except ValueError as exc:
+        return f"Hybrid KEM inspection failed: {exc}", None
 
     if not is_pem:
         try:
@@ -321,12 +354,16 @@ def run_inspect(
 
     if chosen == "Private Key":
         cmd = ["openssl", "pkey", "-in", path, "-noout", "-text"]
-        proc = _run_command(cmd, logger, text=True)
+        if hybrid_env is not None:
+            cmd.extend(["-provider", "default", "-provider", "oqsprovider"])
+        proc = _run_command(cmd, logger, text=True, env=hybrid_env)
         out, err = proc.stdout, proc.stderr
 
     elif chosen == "Public Key":
         cmd = ["openssl", "pkey", "-pubin", "-in", path, "-noout", "-text"]
-        proc = _run_command(cmd, logger, text=True)
+        if hybrid_env is not None:
+            cmd.extend(["-provider", "default", "-provider", "oqsprovider"])
+        proc = _run_command(cmd, logger, text=True, env=hybrid_env)
         out, err = proc.stdout, proc.stderr
 
     elif chosen == "OCSP Response":
@@ -353,8 +390,18 @@ def run_inspect(
     cmd_line = f"$ {' '.join(cmd)}"
     body = out.strip() or err.strip()
     extra_sections = []
+    if hybrid_env is not None and proc.returncode != 0:
+        os.remove(path)
+        return "\n\n".join([header, cmd_line, body or "Hybrid KEM inspection failed."]), None
     if include_formats:
         if chosen == "Public Key":
+            if hybrid_env is not None:
+                formats = {
+                    "kind": "public_key", "pkcs8": data, "openssh": None, "rfc4716": None,
+                    "errors": {"openssh": "OpenSSH and RFC4716 formats are not supported for experimental hybrid KEM keys."},
+                }
+                os.remove(path)
+                return "\n\n".join([header, cmd_line, body]), formats
             pub_formats = convert_public_key_formats(path)
             pkcs8_proc = _run_command(["openssl", "pkey", "-pubin", "-in", path], logger, text=True)
             pkcs8_pem = pkcs8_proc.stdout.strip()
@@ -375,6 +422,13 @@ def run_inspect(
                 "errors": errors
             }
         elif chosen == "Private Key":
+            if hybrid_env is not None:
+                formats = {
+                    "kind": "private_key", "pkcs8": data, "pkcs1": None, "sec1": None, "putty_ppk": None,
+                    "errors": {"private_formats": "PKCS1, SEC1 and PuTTY formats are not supported for experimental hybrid KEM keys."},
+                }
+                os.remove(path)
+                return "\n\n".join([header, cmd_line, body]), formats
             priv_formats = convert_private_key_formats(path)
             pkcs8_proc = _run_command(["openssl", "pkey", "-in", path], logger, text=True)
             pkcs8_pem = pkcs8_proc.stdout.strip()

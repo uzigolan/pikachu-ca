@@ -1714,7 +1714,8 @@ def inspect():
                     is_pqc_public_key,
                     is_ssh2_supported,
                     logger=app.logger,
-                    include_formats=include_formats
+                    include_formats=include_formats,
+                    hybrid_kem_config=app.config,
                 )
 
     return render_template("inspect.html",

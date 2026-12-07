@@ -3,10 +3,14 @@ import os
 import subprocess
 
 import pytest
+from asn1crypto import core, pem
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask, get_flashed_messages
 from flask_login import LoginManager
 
 import api_v1
+import inspect_logic
 import openssl_utils
 import x509_keys
 import x509_requests
@@ -251,3 +255,123 @@ def test_hybrid_export_probe_checks_private_and_public_pem(monkeypatch):
         openssl_utils.check_hybrid_kem_export("x25519mlkem768", env)
     assert calls[1][1]["input"] == b"-----BEGIN PRIVATE KEY-----\n"
     assert all(call[1]["env"] is env for call in calls)
+
+
+class _TestKeyAlgorithm(core.Sequence):
+    _fields = [("algorithm", core.ObjectIdentifier)]
+
+
+class _TestPrivateKey(core.Sequence):
+    _fields = [("version", core.Integer), ("algorithm", _TestKeyAlgorithm), ("key", core.OctetString)]
+
+
+class _TestPublicKey(core.Sequence):
+    _fields = [("algorithm", _TestKeyAlgorithm), ("key", core.BitString)]
+
+
+def _test_key_pem(oid, private):
+    if private:
+        key = _TestPrivateKey({"version": 0, "algorithm": {"algorithm": oid}, "key": b"test"})
+        return pem.armor("PRIVATE KEY", key.dump()).decode("ascii")
+    key = _TestPublicKey({"algorithm": {"algorithm": oid}, "key": (0,)})
+    return pem.armor("PUBLIC KEY", key.dump()).decode("ascii")
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("include_formats", [False, True])
+@pytest.mark.parametrize("oid_index", [0, 1, 2])
+def test_inspect_hybrid_pem_uses_isolated_provider(monkeypatch, tmp_path, private, include_formats, oid_index):
+    conf = tmp_path / "hybrid.cnf"
+    conf.write_text("# test\n")
+    names = list(openssl_utils.HYBRID_KEM_ALGORITHMS.values())
+    config = {"HYBRID_KEM_OPENSSL_CONF": str(conf)}
+    config.update({name: f"2.25.{index + 1}" for index, name in enumerate(names)})
+    data = _test_key_pem(f"2.25.{oid_index + 1}", private)
+    calls = []
+
+    def run(cmd, logger, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Hybrid key information", stderr="")
+
+    def unsupported(*args):
+        pytest.fail("Classical format conversion must not run for a hybrid key")
+
+    monkeypatch.setattr(inspect_logic, "_run_command", run)
+    result, formats = inspect_logic.run_inspect(
+        data, [("Private Key", []), ("Public Key", [])],
+        unsupported, unsupported, unsupported, unsupported, unsupported, unsupported,
+        include_formats=include_formats, hybrid_kem_config=config,
+    )
+    assert "Hybrid key information" in result
+    assert calls[0][1]["env"]["OPENSSL_CONF"] == str(conf)
+    assert calls[0][1]["env"][names[oid_index]] == f"2.25.{oid_index + 1}"
+    assert "oqsprovider" in calls[0][0]
+    if include_formats:
+        assert formats["pkcs8"] == data
+        assert formats["kind"] == ("private_key" if private else "public_key")
+    else:
+        assert formats is None
+
+
+def test_inspect_classical_key_does_not_use_hybrid_provider(monkeypatch, tmp_path):
+    config = {"HYBRID_KEM_OPENSSL_CONF": str(tmp_path / "missing.cnf")}
+    config.update({name: "2.25.123" for name in openssl_utils.HYBRID_KEM_ALGORITHMS.values()})
+    calls = []
+    def run(cmd, logger, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="Classical key", stderr="")
+    monkeypatch.setattr(inspect_logic, "_run_command", run)
+    result, _ = inspect_logic.run_inspect(
+        _test_key_pem("1.2.840.113549.1.1.1", False), [("Public Key", [])],
+        None, None, None, None, None, None, hybrid_kem_config=config,
+    )
+    assert "Classical key" in result
+    assert calls[0]["env"] is None
+
+
+def test_inspect_hybrid_key_reports_invalid_provider_config(tmp_path):
+    config = {"HYBRID_KEM_OPENSSL_CONF": str(tmp_path / "missing.cnf")}
+    config.update({name: "2.25.123" for name in openssl_utils.HYBRID_KEM_ALGORITHMS.values()})
+    result, formats = inspect_logic.run_inspect(
+        _test_key_pem("2.25.123", False), [("Public Key", [])],
+        None, None, None, None, None, None, hybrid_kem_config=config,
+    )
+    assert "Hybrid KEM inspection failed" in result
+    assert "not found" in result
+    assert formats is None
+
+
+def test_inspect_hybrid_key_surfaces_provider_failure(monkeypatch, tmp_path):
+    conf = tmp_path / "hybrid.cnf"
+    conf.write_text("# test\n")
+    config = {"HYBRID_KEM_OPENSSL_CONF": str(conf)}
+    config.update({name: "2.25.123" for name in openssl_utils.HYBRID_KEM_ALGORITHMS.values()})
+    monkeypatch.setattr(inspect_logic, "_run_command", lambda cmd, logger, **kwargs:
+                        subprocess.CompletedProcess(cmd, 1, stdout="", stderr="provider decode failed"))
+    result, formats = inspect_logic.run_inspect(
+        _test_key_pem("2.25.123", False), [("Public Key", [])],
+        None, None, None, None, None, None, include_formats=True, hybrid_kem_config=config,
+    )
+    assert "provider decode failed" in result
+    assert formats is None
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_inspect_real_classical_pem_with_invalid_hybrid_config(tmp_path, private):
+    key = ec.generate_private_key(ec.SECP256R1())
+    if private:
+        key_pem = key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    else:
+        key_pem = key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    config = {"HYBRID_KEM_OPENSSL_CONF": str(tmp_path / "missing.cnf")}
+    config.update({name: "2.25.123" for name in openssl_utils.HYBRID_KEM_ALGORITHMS.values()})
+    result, _ = inspect_logic.run_inspect(
+        key_pem.decode("ascii"), [("Private Key", []), ("Public Key", [])],
+        None, None, None, None, None, None, hybrid_kem_config=config,
+    )
+    assert "prime256v1" in result
+    assert "inspection failed" not in result
