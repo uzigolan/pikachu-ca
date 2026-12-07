@@ -3,10 +3,49 @@ Utility functions for OpenSSL operations with optional oqsprovider support.
 """
 import subprocess
 import functools
+import os
 import re
 
 # Global cache for provider availability
 _OQSPROVIDER_AVAILABLE = None
+
+HYBRID_KEM_ALGORITHMS = {
+    "x25519mlkem768": "OQS_OID_X25519MLKEM768",
+    "secp256r1mlkem768": "OQS_OID_SECP256R1MLKEM768",
+    "secp384r1mlkem1024": "OQS_OID_SECP384R1MLKEM1024",
+}
+
+
+def hybrid_kem_environment(config):
+    """Build an isolated OpenSSL environment for experimental hybrid keys."""
+    config_path = config.get("HYBRID_KEM_OPENSSL_CONF", "").strip()
+    if not config_path:
+        return None
+    if not os.path.isfile(config_path):
+        raise ValueError(f"Hybrid KEM OpenSSL config not found: {config_path}")
+    env = os.environ.copy()
+    env["OPENSSL_CONF"] = config_path
+    for name in HYBRID_KEM_ALGORITHMS.values():
+        oid = config.get(name, "").strip()
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", oid):
+            raise ValueError(f"Missing or invalid hybrid KEM OID: {name}")
+        env[name] = oid
+    return env
+
+
+def check_hybrid_kem_export(algorithm, env):
+    """Verify that the configured provider can generate and export a PEM key pair."""
+    providers = ["-provider", "default", "-provider", "oqsprovider"]
+    private = subprocess.run(
+        ["openssl", "genpkey", "-algorithm", algorithm, *providers],
+        capture_output=True, check=True, timeout=30, env=env,
+    )
+    public = subprocess.run(
+        ["openssl", "pkey", "-pubout", *providers],
+        input=private.stdout, capture_output=True, check=True, timeout=30, env=env,
+    )
+    if b"-----BEGIN PRIVATE KEY-----" not in private.stdout or b"-----BEGIN PUBLIC KEY-----" not in public.stdout:
+        raise ValueError(f"Hybrid KEM PEM export failed for {algorithm}")
 
 
 def cnsa_listener_enabled(config, logger):

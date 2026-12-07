@@ -25,7 +25,10 @@ from flask import Blueprint, current_app, g, jsonify, request
 from edition import feature_enabled
 from events import log_event
 from extensions import db
-from openssl_utils import get_available_key_algorithms, get_provider_args
+from openssl_utils import (
+    HYBRID_KEM_ALGORITHMS, check_hybrid_kem_export, get_available_key_algorithms,
+    get_provider_args, hybrid_kem_environment,
+)
 from ra_policies import DEFAULT_VALIDITY_DAYS, RAPolicyManager
 from user_models import get_all_users, get_user_by_id, create_user_db
 from users import verify_api_token
@@ -588,6 +591,7 @@ def generate_key():
     key_size = str(data.get("key_size") or "2048")
     curve_name = (data.get("curve_name") or "prime256v1").strip()
     pqc_alg = (data.get("pqc_alg") or "mldsa44").strip()
+    key_env = None
 
     if not name:
         return jsonify({"error": "'name' is required"}), 400
@@ -607,24 +611,34 @@ def generate_key():
         else:  # PQC
             if not feature_enabled("pqc_keys"):
                 return jsonify({"error": "PQC keys require the Enterprise edition"}), 403
-            try:
-                available = get_available_key_algorithms()
-            except (OSError, subprocess.SubprocessError) as e:
-                return jsonify({"error": f"Unable to check PQC key algorithms: {e}"}), 503
-            if pqc_alg.lower() not in available:
-                return jsonify({"error": "PQC algorithm unavailable in active OpenSSL providers"}), 400
+            if pqc_alg.lower() in HYBRID_KEM_ALGORITHMS:
+                try:
+                    key_env = hybrid_kem_environment(current_app.config)
+                    if key_env is None:
+                        return jsonify({"error": "Experimental hybrid KEM configuration is disabled"}), 400
+                    check_hybrid_kem_export(pqc_alg, key_env)
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    return jsonify({"error": f"Hybrid KEM export unavailable: {e}"}), 503
+                pqc_alg = pqc_alg.lower()
+            else:
+                try:
+                    available = get_available_key_algorithms()
+                except (OSError, subprocess.SubprocessError) as e:
+                    return jsonify({"error": f"Unable to check PQC key algorithms: {e}"}), 503
+                if pqc_alg.lower() not in available:
+                    return jsonify({"error": "PQC algorithm unavailable in active OpenSSL providers"}), 400
             cmd = ["openssl", "genpkey", "-algorithm", pqc_alg]
-            cmd.extend(get_provider_args())
+            cmd.extend(["-provider", "default", "-provider", "oqsprovider"] if key_env is not None else get_provider_args())
             cmd.extend(["-out", priv_path])
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=key_env)
         if res.returncode != 0:
             return jsonify({"error": f"Key generation failed: {res.stderr.strip()}"}), 500
 
         pub_cmd = ["openssl", "pkey", "-in", priv_path, "-pubout"]
-        pub_cmd.extend(get_provider_args())
+        pub_cmd.extend(["-provider", "default", "-provider", "oqsprovider"] if key_env is not None else get_provider_args())
         pub_cmd.extend(["-out", pub_path])
-        res = subprocess.run(pub_cmd, capture_output=True, text=True)
+        res = subprocess.run(pub_cmd, capture_output=True, text=True, env=key_env)
         if res.returncode != 0:
             return jsonify({"error": f"Public key extraction failed: {res.stderr.strip()}"}), 500
 

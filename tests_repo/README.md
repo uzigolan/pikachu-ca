@@ -6,6 +6,7 @@ Two pytest suites live here:
 - `test_certificates_scale.py`: certificate-list scale coverage for `/certs`, including pagination and lazy metadata cache backfill.
 - `../tests/test_scep_renewal.py`: isolated SCEP renewal, event success/failure, schema-upgrade, and certificate-relationship visibility tests (no live database required).
 - `test_pqc_key_options.py` and `test_cnsa_listener.py`: isolated PQC key generation, CSR restrictions, and CNSA listener policy tests. Run with `.venv\Scripts\python.exe -m pytest --noconftest tests_repo\test_pqc_key_options.py tests_repo\test_cnsa_listener.py`.
+- Experimental hybrid KEM key export requires a compatible OQS provider and the separate `[HYBRID_KEM]` configuration in `README_CONFIG.md`. Validate actual key generation and PEM decoding on the target Linux host; the isolated tests do not supply that provider.
 
 ## Quick start
 - Activate venv: `.\.venv\Scripts\activate`

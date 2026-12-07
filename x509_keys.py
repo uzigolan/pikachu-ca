@@ -6,10 +6,13 @@ import shutil
 import getpass
 from urllib.parse import unquote
 from datetime import datetime
-from flask import Blueprint, request, render_template, redirect, url_for, flash, send_file, make_response, jsonify, abort
+from flask import Blueprint, current_app, g, request, render_template, redirect, url_for, flash, send_file, make_response, jsonify, abort
 from flask_login import login_required, current_user
 from extensions import db
-from openssl_utils import get_available_key_algorithms, get_provider_args
+from openssl_utils import (
+    HYBRID_KEM_ALGORITHMS, check_hybrid_kem_export, get_available_key_algorithms,
+    get_provider_args, hybrid_kem_environment,
+)
 from edition import feature_enabled
 
 x509_keys_bp = Blueprint("keys", __name__, template_folder="html_templates")
@@ -22,10 +25,13 @@ PQC_ALGORITHM_CHOICES = [
     ("mlkem512", "ML-KEM-512 (encapsulation only)"),
     ("mlkem768", "ML-KEM-768 (encapsulation only)"),
     ("mlkem1024", "ML-KEM-1024 (encapsulation only)"),
+    ("x25519mlkem768", "X25519MLKEM768 (experimental encapsulation only)"),
+    ("secp256r1mlkem768", "SecP256r1MLKEM768 (experimental encapsulation only)"),
+    ("secp384r1mlkem1024", "SecP384r1MLKEM1024 (experimental encapsulation only)"),
 ]
 
 PQC_ALGORITHM_LABELS = dict(PQC_ALGORITHM_CHOICES)
-KEM_ALGORITHMS = frozenset(("mlkem512", "mlkem768", "mlkem1024"))
+KEM_ALGORITHMS = frozenset(("mlkem512", "mlkem768", "mlkem1024", *HYBRID_KEM_ALGORITHMS))
 PQC_OID_TO_NAME = {
     "2.16.840.1.101.3.4.3.17": "mldsa44",
     "2.16.840.1.101.3.4.3.18": "mldsa65",
@@ -38,9 +44,36 @@ PQC_OID_TO_NAME = {
     "1.3.6.1.4.1.2.267.7.8.7": "mldsa87",
 }
 
+def _check_hybrid_export_once(algorithm, env):
+    checked = getattr(g, "checked_hybrid_kem_exports", None)
+    if checked is None:
+        checked = g.checked_hybrid_kem_exports = set()
+    if algorithm not in checked:
+        check_hybrid_kem_export(algorithm, env)
+        checked.add(algorithm)
+
+
 def available_pqc_choices():
     available = get_available_key_algorithms()
-    return [(value, label) for value, label in PQC_ALGORITHM_CHOICES if value in available]
+    choices = [(value, label) for value, label in PQC_ALGORITHM_CHOICES
+               if value in available and value not in HYBRID_KEM_ALGORITHMS]
+    try:
+        env = hybrid_kem_environment(current_app.config)
+    except ValueError as exc:
+        current_app.logger.warning("Hybrid KEM configuration error: %s", exc)
+        flash(f"Hybrid KEM configuration error: {exc}", "error")
+        return choices
+    if env is not None:
+        for value, label in PQC_ALGORITHM_CHOICES:
+            if value in HYBRID_KEM_ALGORITHMS:
+                try:
+                    _check_hybrid_export_once(value, env)
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    current_app.logger.warning("Hybrid KEM %s unavailable: %s", value, exc)
+                    flash(f"Hybrid KEM {label} unavailable: {exc}", "error")
+                else:
+                    choices.append((value, label))
+    return choices
 
 
 def is_kem_key(key_obj):
@@ -159,7 +192,7 @@ def generate_key():
     if pqc_enabled:
         try:
             pqc_algorithms = available_pqc_choices()
-        except (OSError, subprocess.SubprocessError) as e:
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
             flash(f"Unable to check PQC key algorithms: {e}", "error")
     if request.method == "POST":
         key_name = request.form.get("key_name")
@@ -171,6 +204,7 @@ def generate_key():
         key_size = None
         curve_name = None
         pqc_alg   = None
+        key_env = None
         # temp file for private key
         priv_f = tempfile.NamedTemporaryFile(delete=False, suffix=".pem")
         priv_path = priv_f.name
@@ -202,19 +236,25 @@ def generate_key():
                     os.unlink(priv_path)
                     return redirect(url_for("keys.generate_key"))
                 cmd = ["openssl", "genpkey", "-algorithm", pqc_alg]
-                # Add provider args only if oqsprovider is available
-                cmd.extend(get_provider_args())
+                if pqc_alg in HYBRID_KEM_ALGORITHMS:
+                    key_env = hybrid_kem_environment(current_app.config)
+                    if key_env is None:
+                        raise ValueError("Experimental hybrid KEM configuration is disabled")
+                    cmd.extend(["-provider", "default", "-provider", "oqsprovider"])
+                else:
+                    cmd.extend(get_provider_args())
                 cmd.extend(["-out", priv_path])
             else:
                 flash("Invalid key type.", "error")
                 os.unlink(priv_path)
                 return redirect(url_for("keys.generate_key"))
 
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            subprocess.run(cmd, check=True, capture_output=True, text=True, env=key_env)
 
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError, ValueError) as e:
             os.unlink(priv_path)
-            flash(f"Error generating key: {e.stderr}", "error")
+            detail = e.stderr if isinstance(e, subprocess.CalledProcessError) else str(e)
+            flash(f"Error generating key: {detail}", "error")
             return redirect(url_for("keys.generate_key"))
 
         # extract public key
@@ -225,9 +265,12 @@ def generate_key():
         try:
             pub_cmd = ["openssl", "pkey", "-in", priv_path, "-pubout"]
             # Add provider args if available (needed for PQC keys)
-            pub_cmd.extend(get_provider_args())
+            if key_env is not None:
+                pub_cmd.extend(["-provider", "default", "-provider", "oqsprovider"])
+            else:
+                pub_cmd.extend(get_provider_args())
             pub_cmd.extend(["-out", pub_path])
-            subprocess.run(pub_cmd, check=True, capture_output=True, text=True)
+            subprocess.run(pub_cmd, check=True, capture_output=True, text=True, env=key_env)
 
         except subprocess.CalledProcessError as e:
             os.unlink(priv_path); os.unlink(pub_path)
@@ -355,9 +398,15 @@ def check_key_supported(key_obj):
         if not algorithm:
             algorithm = PQC_OID_TO_NAME.get((key_obj.key_type or "").strip(), "")
         try:
+            if algorithm in HYBRID_KEM_ALGORITHMS:
+                env = hybrid_kem_environment(current_app.config)
+                if env is None:
+                    return False, "Experimental hybrid KEM configuration is disabled"
+                _check_hybrid_export_once(algorithm, env)
+                return True, None
             if algorithm and algorithm not in get_available_key_algorithms():
                 return False, "Unsupported by active OpenSSL providers"
-        except (OSError, subprocess.SubprocessError) as e:
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
             return False, f"Could not check OpenSSL algorithms: {e}"
     return True, None
 

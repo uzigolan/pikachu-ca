@@ -192,6 +192,10 @@ CONFIG_PATH = os.path.join(basedir, "config.ini")
 _cfg = configparser.ConfigParser()
 _cfg.read(CONFIG_PATH)
 
+app.config["HYBRID_KEM_OPENSSL_CONF"] = _cfg.get("HYBRID_KEM", "openssl_conf", fallback="").strip()
+for _oid_name in ("OQS_OID_X25519MLKEM768", "OQS_OID_SECP256R1MLKEM768", "OQS_OID_SECP384R1MLKEM1024"):
+    app.config[_oid_name] = _cfg.get("HYBRID_KEM", _oid_name, fallback="").strip()
+
 # — General Flask —
 
 app.config["SECRET_KEY"] = _cfg.get("DEFAULT", "SECRET_KEY", fallback="please-set-me")
